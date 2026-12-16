@@ -1,0 +1,17 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "PowerShades TruePoE motor",
+        "description": "Enter the IP address or hostname of the motor.",
+        "data": { "host": "Host" }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach a PowerShades PoE motor at that address."
+    },
+    "abort": {
+      "already_configured": "This motor is already set up."
+    }
+  }
+}
