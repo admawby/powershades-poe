@@ -7,8 +7,19 @@ endpoint, reverse-engineered from the motor's own device.shtml/lib.js:
   GET /ajax.shtml?<command>      -> empty 200 (up, down, stop, set_position=N, ...)
   GET /device.shtml              -> HTML with serial, hostname and device name
 
-The server handles one connection at a time and is slow, so every request
-to a host goes through a lock and gets a generous timeout.
+The server handles ONE TCP connection at a time, so every request to a host
+is serialized through a lock. Crucially, a shade that is moving must still be
+able to accept a `stop`: if a status poll and a stop command race on that
+single connection one of them is dropped, which is why a naive stop "does
+nothing" mid-motion. Two things prevent that here:
+
+  * reads take the lock per attempt (never held across retry back-offs), so a
+    waiting command slips in between a poll's retries; and
+  * a command raises a priority flag (`command_active`) that the coordinator
+    checks to skip status polls entirely while the command is in flight.
+
+`stop` is additionally sent as a short burst of retries so a single dropped
+request can't swallow it.
 """
 
 from __future__ import annotations
@@ -34,6 +45,12 @@ BIT_BOTTOM_LIMIT = 7
 BIT_WAND_UP = 16
 BIT_WAND_DOWN = 17
 BIT_WAND_STOP = 18
+
+# Per-request HTTP timeouts. Kept short so a slow/ignored poll frees the shared
+# connection quickly and a stop can land within a couple of seconds.
+READ_TIMEOUT = 6
+COMMAND_TIMEOUT = 6
+DEVICE_INFO_TIMEOUT = 12
 
 
 class PowerShadesError(Exception):
@@ -73,30 +90,68 @@ class Status:
 
 
 class PowerShadesClient:
-    def __init__(self, host: str, session: aiohttp.ClientSession, timeout: float = 15) -> None:
+    def __init__(self, host: str, session: aiohttp.ClientSession) -> None:
         self.host = host
         self._session = session
-        self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._lock = asyncio.Lock()
+        self._cmd_active = 0
 
-    async def _get(self, path: str, retries: int = 2) -> str:
+    @property
+    def command_active(self) -> bool:
+        """True while a movement/stop command is being delivered.
+
+        The coordinator reads this to skip status polls, so the single-
+        connection motor isn't answering a poll when a stop arrives.
+        """
+        return self._cmd_active > 0
+
+    async def _raw(self, path: str, timeout: float) -> str:
         url = f"http://{self.host}/{path}"
+        async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
+            if resp.status != 200:
+                raise PowerShadesError(f"{url} returned HTTP {resp.status}")
+            return await resp.text(errors="replace")
+
+    async def _read(self, path: str, retries: int = 2, timeout: float = READ_TIMEOUT) -> str:
+        """A status/info GET. The lock is taken per attempt and released during
+        the back-off, so a pending command can slip in between retries."""
         last: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 async with self._lock:
-                    async with self._session.get(url, timeout=self._timeout) as resp:
-                        if resp.status != 200:
-                            raise PowerShadesError(f"{url} returned HTTP {resp.status}")
-                        return await resp.text(errors="replace")
+                    return await self._raw(path, timeout)
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
                 last = err
-                if attempt < retries:
+                # Don't keep retrying (and re-grabbing the connection) while a
+                # command is waiting for it.
+                if attempt < retries and not self.command_active:
                     await asyncio.sleep(0.5 * (attempt + 1))
-        raise PowerShadesError(f"{url}: {last!r}")
+                else:
+                    break
+        raise PowerShadesError(f"http://{self.host}/{path}: {last!r}")
+
+    async def _command(self, cmd: str, tries: int = 2, gap: float = 0.25) -> None:
+        """A control GET, sent with priority over polling and retried in a
+        tight burst so a single dropped request doesn't lose the command."""
+        path = "ajax.shtml?" + cmd
+        last: Exception | None = None
+        self._cmd_active += 1
+        try:
+            async with self._lock:
+                for attempt in range(tries):
+                    try:
+                        await self._raw(path, COMMAND_TIMEOUT)
+                        return
+                    except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                        last = err
+                        if attempt < tries - 1:
+                            await asyncio.sleep(gap)
+        finally:
+            self._cmd_active -= 1
+        raise PowerShadesError(f"{self.host} command {cmd!r} failed: {last!r}")
 
     async def read_vars(self, names: tuple[str, ...] | list[str]) -> list[str]:
-        text = await self._get("ajax.shtml?var=" + ",".join(names))
+        text = await self._read("ajax.shtml?var=" + ",".join(names))
         try:
             values = json.loads(text.replace("\n", "\\n").replace("\r", "\\r"))
         except ValueError as err:
@@ -117,7 +172,7 @@ class PowerShadesClient:
         )
 
     async def device_info(self) -> DeviceInfo:
-        page = await self._get("device.shtml")
+        page = await self._read("device.shtml", timeout=DEVICE_INFO_TIMEOUT)
         serial = _after_label(page, "Serial Number:")
         hostname = _after_label(page, "Hostname:")
         m = re.search(r'id="devname"[^>]*value="([^"]*)"', page, re.S)
@@ -126,26 +181,25 @@ class PowerShadesClient:
             raise PowerShadesError(f"{self.host} does not look like a PowerShades PoE motor")
         return DeviceInfo(serial=serial, hostname=hostname, name=name or hostname)
 
-    async def command(self, cmd: str) -> None:
-        await self._get("ajax.shtml?" + cmd, retries=1)
-
     async def open(self) -> None:
-        await self.command("up")
+        await self._command("up")
 
     async def close(self) -> None:
-        await self.command("down")
+        await self._command("down")
 
     async def stop(self) -> None:
-        await self.command("stop")
+        # Sent as a burst: a stop that arrives mid-motion must not be lost to a
+        # single dropped request on the one-connection server.
+        await self._command("stop", tries=4, gap=0.25)
 
     async def set_position(self, percent_open: int) -> None:
-        await self.command(f"set_position={max(0, min(100, int(percent_open)))}")
+        await self._command(f"set_position={max(0, min(100, int(percent_open)))}")
 
     async def step_up(self) -> None:
-        await self.command("step_up")
+        await self._command("step_up")
 
     async def step_down(self) -> None:
-        await self.command("step_down")
+        await self._command("step_down")
 
 
 def _int(s: str) -> int:

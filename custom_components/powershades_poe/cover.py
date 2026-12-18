@@ -65,8 +65,10 @@ class PowerShadesCover(PowerShadesEntity, CoverEntity):
         await self._after_command(0, -1)
 
     async def async_stop_cover(self, **kwargs: Any) -> None:
+        # stop() takes priority over polling and bursts its retries, so it lands
+        # even while the shade is moving. Only mark idle once it has been sent.
         await self.coordinator.client.stop()
-        self.coordinator.moving(None, 0)
+        self.coordinator.stopped()
         self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 

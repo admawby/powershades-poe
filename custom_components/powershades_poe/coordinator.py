@@ -31,6 +31,11 @@ class PowerShadesCoordinator(DataUpdateCoordinator[Status]):
         self._settled = 0
 
     async def _async_update_data(self) -> Status:
+        # While a command (open/close/stop/set) is being delivered, don't poll:
+        # the motor serves one connection at a time, and a poll racing a stop is
+        # exactly what makes a mid-motion stop fail. Keep the last known state.
+        if self.client.command_active and self.data is not None:
+            return self.data
         try:
             status = await self.client.status()
         except PowerShadesError as err:
@@ -51,6 +56,10 @@ class PowerShadesCoordinator(DataUpdateCoordinator[Status]):
         self._moving_since = time.monotonic()
         self._settled = 0
         self.update_interval = timedelta(seconds=SCAN_INTERVAL_MOVING)
+
+    def stopped(self) -> None:
+        """Movement halted: drop back to idle polling."""
+        self._idle()
 
     def _idle(self) -> None:
         self.target = None
