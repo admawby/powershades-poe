@@ -51,6 +51,17 @@ class PowerShadesCover(PowerShadesEntity, CoverEntity):
     def is_closing(self) -> bool:
         return self.coordinator.direction < 0
 
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        # Surfaced so a tripped overrun guard is visible, not just in the log.
+        last = self.coordinator.last_overrun
+        if last is None:
+            return None
+        return {
+            "last_overrun_stop": last.isoformat(),
+            "last_overrun_position": self.coordinator.last_overrun_position,
+        }
+
     async def _after_command(self, target: int | None, direction: int) -> None:
         self.coordinator.moving(target, direction)
         self.async_write_ha_state()
